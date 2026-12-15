@@ -146,10 +146,20 @@ export async function startHttpTransport(): Promise<HttpServer> {
   const port = parseInt(process.env.MCP_HTTP_PORT || "8080", 10);
   const { secret: s2sSecret, insecureDev } = resolveHttpS2sSecret();
   const host = resolveBindHost(!insecureDev);
-  const isGatewayMode = (process.env.AUTH_MODE || "env") === "gateway";
+  const authMode = (process.env.AUTH_MODE || "env").trim().toLowerCase();
+  if (authMode !== "env" && authMode !== "gateway") {
+    throw new Error("AUTH_MODE must be env or gateway");
+  }
+  const isGatewayMode = authMode === "gateway";
 
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
-    const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+    let url: URL;
+    try {
+      url = new URL(req.url || "/", "http://localhost");
+    } catch {
+      sendJson(res, 400, { error: "Invalid URL" });
+      return;
+    }
 
     // Health endpoint — unauthenticated liveness. Must not read credentials.
     if (url.pathname === "/health") {
