@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createHmac } from "node:crypto";
 import type { AddressInfo } from "node:net";
-import type { Server } from "node:http";
+import { request as httpRequest, type Server } from "node:http";
 import { startHttpTransport, resolveHttpS2sSecret, resolveBindHost } from "../src/index.js";
 import { parseGatewayCredentials } from "../src/credentials.js";
 import { MAX_REQUEST_BODY_BYTES } from "../src/input-limits.js";
@@ -142,6 +142,55 @@ describe("HTTP endpoints", () => {
     const base = await start({ CONDUIT_S2S_SECRET: SECRET, AUTH_MODE: "gateway" });
     expect((await fetch(`${base}/mcp`, { headers: s2s() })).status).toBe(405);
     expect((await fetch(`${base}/nope`)).status).toBe(404);
+  });
+});
+
+describe("startup and request-target hardening", () => {
+  it.each(["bogus", "gatway", "none", "1"])("refuses to start with unknown AUTH_MODE %j", async (mode) => {
+    process.env.CONDUIT_S2S_SECRET = SECRET;
+    process.env.AUTH_MODE = mode;
+    await expect(startHttpTransport()).rejects.toThrow("AUTH_MODE must be env or gateway");
+  });
+
+  it("accepts AUTH_MODE case-insensitively with surrounding whitespace", async () => {
+    const base = await start({ CONDUIT_S2S_SECRET: SECRET, AUTH_MODE: " Gateway " });
+    expect(await (await fetch(base + "/health")).json()).toMatchObject({ authMode: "gateway" });
+  });
+
+  it("defaults to env mode when AUTH_MODE is unset", async () => {
+    const base = await start({ CONDUIT_S2S_SECRET: SECRET });
+    expect(await (await fetch(base + "/health")).json()).toMatchObject({ authMode: "env" });
+  });
+
+  it("answers a malformed request target with 400 before S2S and health handling", async () => {
+    const base = await start({ CONDUIT_S2S_SECRET: SECRET, AUTH_MODE: "gateway" });
+    const { port } = new URL(base);
+    // "//" is a scheme-relative target with an empty host: not parseable against the fixed base.
+    const res = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+      const req = httpRequest({ host: "127.0.0.1", port: Number(port), path: "//", method: "GET" }, (r) => {
+        let body = "";
+        r.on("data", (c) => (body += c));
+        r.on("end", () => resolve({ status: r.statusCode ?? 0, body }));
+      });
+      req.on("error", reject);
+      req.end();
+    });
+    expect(res.status).toBe(400);
+    expect(JSON.parse(res.body)).toEqual({ error: "Invalid URL" });
+  });
+
+  it("ignores a hostile Host header when routing", async () => {
+    const base = await start({ CONDUIT_S2S_SECRET: SECRET, AUTH_MODE: "gateway" });
+    const { port } = new URL(base);
+    const status = await new Promise<number>((resolve, reject) => {
+      const req = httpRequest({ host: "127.0.0.1", port: Number(port), path: "/health", headers: { host: "[bad host" } }, (r) => {
+        r.resume();
+        r.on("end", () => resolve(r.statusCode ?? 0));
+      });
+      req.on("error", reject);
+      req.end();
+    });
+    expect(status).toBe(200);
   });
 });
 
